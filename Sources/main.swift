@@ -2006,13 +2006,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let mid = (lo + hi) / 2
             if lines[mid].time <= pos { idx = mid; lo = mid + 1 } else { hi = mid - 1 }
         }
+        // An empty line marks a pause after a line is sung (interlude, end of song): keep showing
+        // the line that was just sung, fully lit, until the next one starts. Same id, so no
+        // transition plays. Before the first sung line, show the title.
+        while idx >= 0 && lines[idx].text.isEmpty { idx -= 1 }
         guard idx >= 0 else {
             lyricView.update(text: titleLine, id: -1, scroll: .marquee, dimmed: !playing, now: now)
             return
         }
 
         let line = lines[idx]
-        var text = line.text.isEmpty ? "♪" : line.text
+        var text = line.text
         if settings.showTranslation, let tr = line.translation, !tr.isEmpty { text += "  \(tr)" }
 
         let start = line.time

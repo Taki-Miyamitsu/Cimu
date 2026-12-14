@@ -17,9 +17,23 @@
 ## 系统要求
 
 - macOS 13 Ventura 或更新版本（Apple Silicon 和 Intel 均可）
-- Xcode 或 Xcode Command Line Tools（用于编译；可通过 `xcode-select --install` 安装）
+- 用安装包安装不需要任何开发工具；从源码编译需要 Xcode 或 Xcode Command Line Tools（`xcode-select --install`）
 
-## 编译与安装
+## 用安装包安装（推荐）
+
+1. 在 [Releases](https://github.com/Taki-Miyamitsu/Cimu/releases/latest) 页面下载 `Cimu-x.x.pkg`。
+2. 双击安装。词幕会装到「应用程序」，装完自动启动；升级时直接装新版本即可，设置会保留。
+
+词幕没有经过 Apple 公证（需要付费开发者账号），所以第一次双击安装包时 macOS 会提示「无法验证开发者」或「Apple 无法检查其是否包含恶意软件」。这时：
+
+- 打开「系统设置 → 隐私与安全性」，在页面下方找到关于 `Cimu-x.x.pkg` 的提示，点 **仍要打开**，输入密码后再次打开即可；
+- 或者在「终端」里去掉下载标记后再双击：
+
+  ```bash
+  xattr -d com.apple.quarantine ~/Downloads/Cimu-*.pkg
+  ```
+
+## 从源码编译
 
 ```bash
 git clone https://github.com/Taki-Miyamitsu/Cimu.git
@@ -29,15 +43,15 @@ cp -R build/Cimu.app /Applications/
 open /Applications/Cimu.app
 ```
 
-`build.sh` 会编译出同时支持 Apple Silicon 和 Intel 的通用版 `build/Cimu.app`，并做本地临时签名（ad-hoc）。
+`build.sh` 会编译出同时支持 Apple Silicon 和 Intel 的通用版 `build/Cimu.app`，并做本地临时签名（ad-hoc）。`./package.sh` 会在此基础上再生成安装包 `build/Cimu-<版本>.pkg`（版本号取自 `Info.plist`）。
 
-首次在「音乐」里播放歌曲时，macOS 会询问「Cimu 想要控制音乐」，请点 **允许**。词幕 只用这项权限读取当前歌曲信息和播放进度。
+首次在「音乐」里播放歌曲时，macOS 会询问「Cimu 想要控制音乐」，请点 **允许**。词幕只用这项权限读取当前歌曲信息和播放进度。
 
-词幕 没有 Dock 图标，只在菜单栏显示。「音乐」未播放时显示为一个 ♪ 图标。
+词幕没有 Dock 图标，只在菜单栏显示。「音乐」未播放时显示为一个 ♪ 图标。
 
 ## 使用
 
-点击菜单栏上的 词幕 打开菜单：
+点击菜单栏上的词幕打开菜单：
 
 | 选项 | 说明 |
 |---|---|
@@ -56,11 +70,11 @@ open /Applications/Cimu.app
 
 ### 刘海屏说明
 
-macOS 会把放不下、碰到刘海的菜单栏图标整个隐藏。词幕 的处理方式：
+macOS 会把放不下、碰到刘海的菜单栏图标整个隐藏。词幕的处理方式：
 
 - 实际宽度取「你设的宽度」和「当前能放下的最大宽度」中较小的那个，保证歌词不会消失。
 - 宽度上限只受歌词**右侧**图标的限制；左侧的图标会被挤进刘海隐藏（这些 app 仍正常运行）。
-- 按住 ⌘ 拖动菜单栏图标可以调整位置：把 词幕 放得越靠右，能用的宽度越大。**不要**把它拖到所有图标的最左边，那样它只能用刘海旁剩下的那点空间。
+- 按住 ⌘ 拖动菜单栏图标可以调整位置：把词幕放得越靠右，能用的宽度越大。**不要**把它拖到所有图标的最左边，那样它只能用刘海旁剩下的那点空间。
 
 ## 工作原理
 
@@ -72,7 +86,7 @@ macOS 会把放不下、碰到刘海的菜单栏图标整个隐藏。词幕 的�
    - 如果酷狗没找到，而「音乐」显示的是英文名（例如把曾沛慈的「三分鐘熱度」显示为 *Fickle In Affection*），就用 [iTunes Search API](https://performance-partners.apple.com/search-api) 在台湾、香港、日本、韩国、大陆商店里按毫秒级时长找到同一首歌的原文歌名，再按原文歌名重新搜索（酷狗优先）。
 
    少于 3 行有效歌词的结果（如「纯音乐，请欣赏」占位）不算找到。找到的歌词缓存在 `~/Library/Caches/Cimu/`。
-3. **显示与滚动**：在固定宽度内绘制当前这句歌词。放不下时，按「这句已经唱了多少」估算正在唱到的位置，把它保持在可见区域约 40% 处；遇到长间奏时，按字数估算实际演唱时长，避免滚得过慢。
+3. **显示与滚动**：在固定宽度内绘制当前这句歌词。一句唱完后如果有较长的停顿或间奏，会继续显示刚唱完的那句（整句高亮），直到下一句开始，不会变成空白。放不下时，按「这句已经唱了多少」估算正在唱到的位置，把它保持在可见区域约 40% 处；遇到长间奏时，按字数估算实际演唱时长，避免滚得过慢。
 4. **逐字时间**：滚动和逐字效果用的是同一个「正在唱到的位置」，所以高亮的边界不会跑出可见区域。
    - **有酷狗逐字时间轴时（精确）**：每个字在它真实被唱的那段时间里从左到右亮起，字与字之间的停顿、拖长的尾音都会如实停住；亮暗分界也收窄，能看清正在唱哪个字。
    - **只有逐句时间时（估算）**：多数 LRC 歌词只有每句的开始时间。这时把这句的演唱时长（到下一句开始前，长间奏按字数封顶）按「发音量」分给每个字：一个汉字 / 假名 / 谚文算 1，一个英文单词按音节数算（大致按元音组数），空格和标点基本不占时间。
@@ -84,11 +98,22 @@ macOS 会把放不下、碰到刘海的菜单栏图标整个隐藏。词幕 的�
 
 ## 常见问题
 
-**菜单栏完全看不到 词幕**
+**编译报错 `failed to build module 'CoreFoundation'; this SDK is not supported by the compiler`**
+
+这是电脑上的 Swift 编译器和 macOS SDK 版本不一致（通常是 Command Line Tools 只更新了一半，或同时装了 Xcode 和 Command Line Tools 而指向了不同版本），与本项目代码无关。最省事的办法是改用上面的安装包。想自己编译的话，重新安装 Command Line Tools：
+
+```bash
+sudo rm -rf /Library/Developer/CommandLineTools
+xcode-select --install
+```
+
+装了 Xcode 的话，也可以改用 Xcode 自带的工具链：`sudo xcode-select -s /Applications/Xcode.app`。
+
+**菜单栏完全看不到词幕**
 多半是被刘海挡住了。确认它不在所有图标的最左边，或减少菜单栏上的其他图标。
 
 **菜单里提示需要允许控制「音乐」**
-之前点了「不允许」。点那条提示会打开「系统设置 → 隐私与安全性 → 自动化」，给 词幕 打开「音乐」开关。也可以在终端执行下面的命令重置授权，再重新打开 词幕：
+之前点了「不允许」。点那条提示会打开「系统设置 → 隐私与安全性 → 自动化」，给词幕打开「音乐」开关。也可以在终端执行下面的命令重置授权，再重新打开 词幕：
 
 ```bash
 tccutil reset AppleEvents local.lyricsbar
@@ -126,6 +151,8 @@ Cimu/
 ├── Sources/main.swift   # 全部源码：播放状态读取、歌词获取与解析、菜单栏绘制、设置菜单
 ├── Info.plist           # 应用信息（菜单栏 app、自动化权限说明）
 ├── build.sh             # 编译并打包成 build/Cimu.app
+├── package.sh           # 生成安装包 build/Cimu-<版本>.pkg
+├── Packaging/           # 安装包的界面配置和安装前后脚本（退出旧版本、装完自动启动）
 ├── Resources/
 │   ├── AppIcon.icns     # 应用图标
 │   └── AppIcon.png      # 图标预览图
