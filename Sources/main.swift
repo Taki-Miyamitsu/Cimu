@@ -1,4 +1,6 @@
-// LyricsBar — shows synced Apple Music lyrics in the macOS menu bar.
+// 词幕 Cimu — shows synced Apple Music lyrics in the macOS menu bar.
+// (Bundle id, settings domain and status item name stay "lyricsbar" so existing settings,
+// the Automation permission and the menu bar position carry over from the old name.)
 // Fixed, user-set width; long lines scroll in step with the singing.
 
 import Cocoa
@@ -19,7 +21,7 @@ enum TransitionEffect: String, CaseIterable {
         case .slideDown: return "下滑"
         case .scale: return "缩放"
         case .typewriter: return "打字机"
-        case .shatter: return "粉碎"
+        case .shatter: return "雪花"
         }
     }
 }
@@ -137,7 +139,7 @@ enum PlayerSnapshot {
 }
 
 final class MusicBridge {
-    private let queue = DispatchQueue(label: "lyricsbar.music")
+    private let queue = DispatchQueue(label: "cimu.music")
     private var script: NSAppleScript?
     private var busy = false
 
@@ -210,10 +212,12 @@ final class MusicBridge {
 
 // MARK: - LRC parsing
 
-/// Real timing of a word: when the singing reaches `offset` (UTF-16) in the line text.
+/// Real timing of a word: when the singing reaches `offset` (UTF-16) in the line text and,
+/// when the source says so (Kugou KRC), when that word is done.
 struct WordTime: Equatable {
     let offset: Int
     let time: Double
+    var end: Double? = nil
 }
 
 struct LyricLine {
@@ -237,7 +241,9 @@ enum LRC {
     private static let offsetTag = try! NSRegularExpression(pattern: #"^\[offset:\s*([+-]?\d+)\s*\]"#, options: [.caseInsensitive])
     private static let creditPattern = try! NSRegularExpression(
         pattern: #"^\s*[^:：]{1,16}?\s*[:：]"#)
-    private static let creditWords = ["作词", "作曲", "编曲", "制作", "词", "曲", "混音", "录音", "和声", "监制", "母带",
+    private static let creditWords = ["作词", "作曲", "编曲", "制作", "词", "詞", "曲", "混音", "录音", "錄音", "和声", "和聲",
+                                      "监制", "監製", "製作", "編曲", "母带", "主唱", "演唱", "原唱",
+                                      "Lyrics", "Composed", "Produced", "Arranged", "Vocal", "Singer",
                                       "吉他", "贝斯", "鼓", "弦乐", "OP", "SP", "出品", "发行", "企划", "统筹",
                                       "Lyricist", "Composer", "Arranger", "Producer", "Written", "Mixing", "Mastering"]
 
@@ -331,8 +337,9 @@ enum LRC {
         return creditWords.contains { head.localizedCaseInsensitiveContains($0) }
     }
 
-    static func buildLines(lrc: String, tlrc: String?, lyricsfile: String? = nil, showCredits: Bool) -> [LyricLine] {
-        var main = parse(lrc)
+    static func buildLines(lrc: String, tlrc: String?, lyricsfile: String? = nil, krc: String? = nil,
+                           showCredits: Bool) -> [LyricLine] {
+        var main = krc.map(KRC.parse).flatMap { $0.isEmpty ? nil : $0 } ?? parse(lrc)
         if !showCredits { main = main.filter { !isCredit($0.text) } }
         var lines = main.map { LyricLine(time: $0.time, text: $0.text, translation: nil, words: $0.words, end: $0.end) }
         if let lf = lyricsfile { LyricsFile.attach(LyricsFile.parse(lf), to: &lines) }
@@ -353,6 +360,103 @@ enum LRC {
             result.append(l)
         }
         return result
+    }
+}
+
+// MARK: - Kugou KRC (per-character timing)
+
+/// Kugou's KRC lyrics time every character (or word): "[lineStart,lineLength]<offset,length,0>字…"
+/// in milliseconds, offsets relative to the line. The download is base64 of "krc1" followed by
+/// XOR-scrambled zlib data.
+enum KRC {
+    private static let key: [UInt8] = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
+    private static let lineTag = try! NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+    private static let wordTag = try! NSRegularExpression(pattern: #"<(\d+),(\d+),-?\d+>([^<]*)"#)
+    private static let titleTag = try! NSRegularExpression(pattern: #"^\[ti:(.*)\]$"#)
+    private static let artistTag = try! NSRegularExpression(pattern: #"^\[ar:(.*)\]$"#)
+    private static let infoWords = ["原声带", "原聲帶", "主题曲", "主題曲", "片头曲", "片頭曲", "片尾曲", "插曲",
+                                    "OST", "Soundtrack", "Lyrics by", "Composed by", "Produced by", "Arranged by"]
+
+    /// Kugou often opens a file with lines that are not sung: "title - singer", credits, a
+    /// soundtrack note. They are machine-timed (every character the same length) or name the
+    /// song / singer.
+    private static func isInfoLine(_ text: String, words: [WordTime], title: String?, artist: String?) -> Bool {
+        if LRC.isCredit(text) { return true }
+        if infoWords.contains(where: { text.localizedCaseInsensitiveContains($0) }) { return true }
+        let lengths = words.compactMap { w in w.end.map { $0 - w.time } }
+        if lengths.count >= 3, let lo = lengths.min(), let hi = lengths.max(), hi - lo < 0.02 { return true }
+        let n = LyricsFetcher.norm(text)
+        if ["歌词", "lyrics", "lyric"].contains(n) { return true }   // a bare "歌詞" heading
+        let t = LyricsFetcher.norm(title ?? ""), a = LyricsFetcher.norm(artist ?? "")
+        if !t.isEmpty && n == t { return true }
+        if !a.isEmpty && n == a { return true }
+        // "title - singer", "title(singer)", "singer - title"
+        if !t.isEmpty, !a.isEmpty, n.contains(t), n.contains(a) { return true }
+        return false
+    }
+
+    static func decode(base64 s: String) -> String? {
+        guard let raw = Data(base64Encoded: s), raw.count > 6, raw.prefix(4) == Data("krc1".utf8) else { return nil }
+        var bytes = [UInt8](raw.dropFirst(4))
+        for i in bytes.indices { bytes[i] ^= key[i % key.count] }
+        // A zlib stream: skip its 2-byte header, Foundation's .zlib inflates raw DEFLATE.
+        guard bytes.count > 2,
+              let out = try? (Data(bytes.dropFirst(2)) as NSData).decompressed(using: .zlib) else { return nil }
+        return String(data: out as Data, encoding: .utf8)
+    }
+
+    static func parse(_ s: String) -> [LRC.Entry] {
+        var out: [LRC.Entry] = []
+        var title: String?, artist: String?
+        for raw in s.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ns = line as NSString
+            let full = NSRange(location: 0, length: ns.length)
+            if let m = titleTag.firstMatch(in: line, range: full) { title = ns.substring(with: m.range(at: 1)); continue }
+            if let m = artistTag.firstMatch(in: line, range: full) { artist = ns.substring(with: m.range(at: 1)); continue }
+            guard let m = lineTag.firstMatch(in: line, range: full) else { continue }
+            let start = (Double(ns.substring(with: m.range(at: 1))) ?? 0) / 1000
+            let lineLength = (Double(ns.substring(with: m.range(at: 2))) ?? 0) / 1000
+            let body = ns.substring(with: m.range(at: 3))
+            let bns = body as NSString
+            var text = ""
+            var len = 0
+            var words: [WordTime] = []
+            for w in wordTag.matches(in: body, range: NSRange(location: 0, length: bns.length)) {
+                let piece = bns.substring(with: w.range(at: 3))
+                let n = (piece as NSString).length
+                guard n > 0 else { continue }
+                let off = (Double(bns.substring(with: w.range(at: 1))) ?? 0) / 1000
+                let dur = (Double(bns.substring(with: w.range(at: 2))) ?? 0) / 1000
+                if !piece.trimmingCharacters(in: .whitespaces).isEmpty {
+                    words.append(WordTime(offset: len, time: start + off, end: start + off + max(0, dur)))
+                }
+                text += piece
+                len += n
+            }
+            // Trim, moving the offsets along.
+            let leadN = (String(text.prefix(while: { $0.isWhitespace })) as NSString).length
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            let n = (trimmed as NSString).length
+            words = words.compactMap { w in
+                let o = w.offset - leadN
+                return o >= 0 && o < n ? WordTime(offset: o, time: w.time, end: w.end) : nil
+            }
+            // Opening lines that are not sung (the title marquee already shows the song).
+            if out.allSatisfy({ $0.text.isEmpty }), isInfoLine(trimmed, words: words, title: title, artist: artist) { continue }
+            out.append(LRC.Entry(time: start, text: trimmed, words: words.count >= 2 ? words : [],
+                                 end: words.last?.end ?? start + lineLength))
+        }
+        return out.enumerated().sorted { a, b in
+            a.element.time == b.element.time ? a.offset < b.offset : a.element.time < b.element.time
+        }.map { $0.element }
+    }
+
+    /// Plain LRC (line times only) for code that only needs the lines.
+    static func plainLRC(_ entries: [LRC.Entry]) -> String {
+        entries.map { e in
+            String(format: "[%02d:%05.2f]", Int(e.time) / 60, e.time.truncatingRemainder(dividingBy: 60)) + e.text
+        }.joined(separator: "\n")
     }
 }
 
@@ -573,8 +677,10 @@ final class LineTimeline {
     let unitOffsets: [Int]      // where each 词 / 短语 starts; empty for 字 (continuous)
     let unitTimes: [Double]
     static let unitFade = 0.12  // a word / phrase fades in over this long
+    let exact: Bool             // every word's start and end come from the source (no estimate)
 
-    init(length: Int, knotOffsets: [Int], knotTimes: [Double], unitOffsets: [Int]) {
+    init(length: Int, knotOffsets: [Int], knotTimes: [Double], unitOffsets: [Int], exact: Bool = false) {
+        self.exact = exact
         self.length = length
         self.knotOffsets = knotOffsets
         self.knotTimes = knotTimes
@@ -758,6 +864,10 @@ enum Karaoke {
                          unit: KaraokeUnit) -> LineTimeline? {
         let len = (text as NSString).length
         guard len > 0 else { return nil }
+        if words.count >= 2, words.allSatisfy({ $0.end != nil }),
+           let exact = exactTimeline(text: text, length: len, words: words, unit: unit) {
+            return exact
+        }
         let (b, w) = weights(text)
         func boundary(_ o: Int) -> Int {   // index of the last boundary <= o
             var lo = 0, hi = b.count - 1
@@ -814,6 +924,23 @@ enum Karaoke {
         }
         return LineTimeline(length: len, knotOffsets: b, knotTimes: times, unitOffsets: units(text, unit))
     }
+
+    /// Every word has a start and an end (Kugou KRC): the highlight crosses each word over
+    /// exactly the time it is sung, and waits during the pauses between words.
+    static func exactTimeline(text: String, length len: Int, words: [WordTime], unit: KaraokeUnit) -> LineTimeline? {
+        let ws = words.filter { $0.offset >= 0 && $0.offset < len }.sorted { $0.offset < $1.offset }
+        guard ws.count >= 2 else { return nil }
+        var offs: [Int] = [], times: [Double] = []
+        if ws[0].offset > 0 { offs.append(0); times.append(ws[0].time) }   // leading text lights with the first word
+        for (i, w) in ws.enumerated() {
+            let next = i + 1 < ws.count ? ws[i + 1].offset : len
+            let s = max(w.time, times.last ?? w.time)
+            let e = max(w.end ?? s, s)
+            offs += [w.offset, next]
+            times += [s, e]
+        }
+        return LineTimeline(length: len, knotOffsets: offs, knotTimes: times, unitOffsets: units(text, unit), exact: true)
+    }
 }
 
 // MARK: - Lyrics fetching (LRCLIB + NetEase), with disk cache
@@ -824,6 +951,8 @@ struct RawLyrics: Codable {
     let tlrc: String?
     /// LRCLIB's `lyricsfile` (word timing), when it has any. Optional so older cache files still decode.
     var lyricsfile: String? = nil
+    /// Kugou KRC text (per-character timing). Optional so older cache files still decode.
+    var krc: String? = nil
 }
 
 final class LyricsFetcher {
@@ -837,12 +966,13 @@ final class LyricsFetcher {
 
     init() {
         cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LyricsBar", isDirectory: true)
+            .appendingPathComponent("Cimu", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 
     private func cacheURL(_ t: TrackInfo) -> URL {
-        let h = SHA256.hash(data: Data("\(t.title)|\(t.artist)|\(Int(t.duration.rounded()))".utf8))
+        // "v2": results cached before per-character timing existed are not reused.
+        let h = SHA256.hash(data: Data("v2|\(t.title)|\(t.artist)|\(Int(t.duration.rounded()))".utf8))
             .map { String(format: "%02x", $0) }.joined()
         return cacheDir.appendingPathComponent(h + ".json")
     }
@@ -852,12 +982,14 @@ final class LyricsFetcher {
         if useCache, let data = try? Data(contentsOf: url), let r = try? JSONDecoder().decode(RawLyrics.self, from: data) {
             return r
         }
-        var result = await search(t)
-        if result == nil, let local = await localizedTrack(t) {
+        // Kugou first: it times every character, so the karaoke follows the real singing.
+        var result = await kugou(t)
+        if result == nil { result = await search(t) }
+        if result?.krc == nil, let local = await localizedTrack(t) {
             // e.g. Music shows "Thinking of Someone - Pets Tseng" but the lyric sites
             // only know "一個人想著一個人 - 曾沛慈".
-            NSLog("LyricsBar: retrying as \(local.title) - \(local.artist)")
-            result = await search(local)
+            NSLog("Cimu: retrying as \(local.title) - \(local.artist)")
+            if let k = await kugou(local) { result = k } else if result == nil { result = await search(local) }
         }
         if let result, let data = try? JSONEncoder().encode(result) {
             try? data.write(to: url)
@@ -956,7 +1088,7 @@ final class LyricsFetcher {
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
             req.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         } else {
-            req.setValue("LyricsBar/1.0 (macOS menu bar lyrics)", forHTTPHeaderField: "User-Agent")
+            req.setValue("Cimu/1.0 (macOS menu bar lyrics)", forHTTPHeaderField: "User-Agent")
         }
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -1006,6 +1138,38 @@ final class LyricsFetcher {
             if let best = cands.first(where: { Self.isUsable(RawLyrics(source: "", lrc: $0.lrc, tlrc: nil)) }) {
                 return RawLyrics(source: "LRCLIB", lrc: best.lrc, tlrc: nil, lyricsfile: best.wordSync)
             }
+        }
+        return nil
+    }
+
+    // MARK: Kugou (per-character timing)
+
+    private func kugou(_ t: TrackInfo) async -> RawLyrics? {
+        guard t.duration > 0 else { return nil }
+        let title = Self.cleanTitle(t.title), artist = Self.primaryArtist(t.artist)
+        let nTitle = Self.norm(title), nArtist = Self.norm(artist)
+        guard let obj = await getJSON(url("https://lyrics.kugou.com/search", [
+            ("ver", "1"), ("man", "yes"), ("client", "pc"), ("keyword", "\(artist) - \(title)"),
+            ("duration", String(Int(t.duration * 1000))), ("hash", "")])) as? [String: Any],
+              let cands = obj["candidates"] as? [[String: Any]] else { return nil }
+        var tries = 0
+        for c in cands {   // in Kugou's own ranking
+            guard tries < 3,
+                  let id = (c["id"] as? String) ?? (c["id"] as? NSNumber)?.stringValue,
+                  let key = c["accesskey"] as? String,
+                  let ms = (c["duration"] as? NSNumber)?.doubleValue else { continue }
+            let diff = abs(ms / 1000 - t.duration)
+            let song = Self.norm(Self.cleanTitle(c["song"] as? String ?? ""))
+            let singer = Self.norm(c["singer"] as? String ?? "")
+            let artistOK = !nArtist.isEmpty && !singer.isEmpty && (singer.contains(nArtist) || nArtist.contains(singer))
+            // Per-character timing only fits the same recording: the length must agree closely.
+            guard Self.titlesMatch(song, nTitle), diff <= 1.5, artistOK || diff <= 0.5 else { continue }
+            tries += 1
+            guard let dl = await getJSON(url("https://lyrics.kugou.com/download", [
+                ("ver", "1"), ("client", "pc"), ("id", id), ("accesskey", key), ("fmt", "krc"), ("charset", "utf8")])) as? [String: Any],
+                  let content = dl["content"] as? String, let krc = KRC.decode(base64: content) else { continue }
+            let r = RawLyrics(source: "酷狗音乐（逐字）", lrc: KRC.plainLRC(KRC.parse(krc)), tlrc: nil, krc: krc)
+            if Self.isUsable(r) { return r }
         }
         return nil
     }
@@ -1287,7 +1451,7 @@ final class LyricView: NSView {
         if tl.unitOffsets.isEmpty {
             // A full point per step: the edge is a ~12 pt soft ramp, so this looks continuous
             // while redrawing far less often than every frame.
-            return Int(charEdge(lay, tl, songTime).rounded())
+            return Int((charEdge(lay, tl, songTime) * 2).rounded())   // half-point steps
         }
         var full = 0, fading = 0.0
         for i in tl.unitOffsets.indices {
@@ -1297,14 +1461,18 @@ final class LyricView: NSView {
         return full * 1_000_000 + Int(fading * 1000)
     }
 
-    private var softEdge: CGFloat { max(6, font.pointSize * 0.9) }
+    /// Width of the soft lit/unlit boundary. With real per-character timing it is kept
+    /// narrow, so it is clear which character is being sung.
+    private func softEdge(_ tl: LineTimeline?) -> CGFloat {
+        tl?.exact == true ? max(2, font.pointSize * 0.22) : max(6, font.pointSize * 0.9)
+    }
 
     /// Center of the soft lit/unlit boundary (relative to the text origin) in 字 mode. It
     /// drifts by half the edge width over the line so nothing is lit at the start and
     /// everything is lit at the end.
     private func charEdge(_ l: TextLayout, _ tl: LineTimeline, _ t: Double) -> CGFloat {
         let pos = tl.position(at: t)
-        return l.x(at: pos) + softEdge * CGFloat(pos / Double(max(1, tl.length)) - 0.5)
+        return l.x(at: pos) + softEdge(tl) * CGFloat(pos / Double(max(1, tl.length)) - 0.5)
     }
 
     private func textX() -> CGFloat {
@@ -1376,7 +1544,7 @@ final class LyricView: NSView {
         }
     }
 
-    // MARK: shatter (粉碎)
+    // MARK: shatter (雪花)
 
     private struct Piece {
         let image: CGImage
@@ -1540,7 +1708,7 @@ final class LyricView: NSView {
         let big: CGFloat = 10_000
         fill(ctx, l.length > n ? 0.6 : 1, origEnd, big)
         if tl.unitOffsets.isEmpty {
-            let g = softEdge
+            let g = softEdge(tl)
             let c = x0 + charEdge(l, tl, t)
             let a0 = c - g / 2, a1 = c + g / 2
             fill(ctx, 1, -big, min(a0, origEnd))
@@ -1711,7 +1879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if track != nil { track = nil; resetLyrics() }
             playing = false
         case .denied:
-            if !denied { NSLog("LyricsBar: not allowed to control Music") }
+            if !denied { NSLog("Cimu: not allowed to control Music") }
             denied = true
             track = nil
             playing = false
@@ -1721,7 +1889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 track = newTrack   // same song, metadata filled in later (e.g. streaming duration)
             }
             if newTrack.key != track?.key {
-                NSLog("LyricsBar: track \(newTrack.title) - \(newTrack.artist) [\(Int(newTrack.duration))s] at \(String(format: "%.1f", pos))s playing=\(isPlaying)")
+                NSLog("Cimu: track \(newTrack.title) - \(newTrack.artist) [\(Int(newTrack.duration))s] at \(String(format: "%.1f", pos))s playing=\(isPlaying)")
                 track = newTrack
                 anchor(pos, sampledAt)
                 playing = isPlaying
@@ -1790,7 +1958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.rebuildLines()
                 self.lyricsState = r.map { .found($0.source) } ?? .notFound
                 let timed = self.lines.filter { !$0.words.isEmpty }.count
-                NSLog("LyricsBar: lyrics \(r?.source ?? "not found") (\(self.lines.count) lines, \(timed) with word timing)")
+                NSLog("Cimu: lyrics \(r?.source ?? "not found") (\(self.lines.count) lines, \(timed) with word timing)")
             }
         }
     }
@@ -1798,7 +1966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildLines() {
         linesVersion += 1
         guard let r = raw else { lines = []; return }
-        lines = LRC.buildLines(lrc: r.lrc, tlrc: r.tlrc, lyricsfile: r.lyricsfile, showCredits: settings.showCredits)
+        lines = LRC.buildLines(lrc: r.lrc, tlrc: r.tlrc, lyricsfile: r.lyricsfile, krc: r.krc, showCredits: settings.showCredits)
     }
 
     // MARK: rendering
@@ -1809,7 +1977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem.button else { return }
         if c {
             statusItem.length = NSStatusItem.squareLength
-            let img = NSImage(systemSymbolName: "music.note", accessibilityDescription: "LyricsBar")
+            let img = NSImage(systemSymbolName: "music.note", accessibilityDescription: "词幕")
             img?.isTemplate = true
             button.image = img
             lyricView.isHidden = true
@@ -1863,7 +2031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if idx != lastLoggedLine && UserDefaults.standard.bool(forKey: "debug") {
             lastLoggedLine = idx
-            NSLog("LyricsBar: [%.2f] line %d @%.2f: %@", pos, idx, start, text)
+            NSLog("Cimu: [%.2f] line %d @%.2f: %@", pos, idx, start, text)
         }
         let key = TimelineKey(version: linesVersion, index: idx, unit: settings.karaokeUnit,
                               start: start, end: start + singDuration)
@@ -1911,7 +2079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
 
         if denied {
-            let warn = item("⚠️ 需要允许 LyricsBar 控制「音乐」…", #selector(openAutomationSettings))
+            let warn = item("⚠️ 需要允许 Cimu 控制「音乐」…", #selector(openAutomationSettings))
             menu.addItem(warn)
             menu.addItem(.separator())
         }
@@ -2043,7 +2211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = item("登录时启动", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
-        menu.addItem(item("退出 LyricsBar", #selector(quit), key: "q"))
+        menu.addItem(item("退出词幕", #selector(quit), key: "q"))
     }
 
     private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
