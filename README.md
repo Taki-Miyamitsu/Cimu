@@ -22,8 +22,8 @@
 ## 编译与安装
 
 ```bash
-git clone https://github.com/Taki-Miyamitsu/LyricsBar.git
-cd LyricsBar
+git clone https://github.com/Taki-Miyamitsu/Cimu.git
+cd Cimu
 ./build.sh
 cp -R build/Cimu.app /Applications/
 open /Applications/Cimu.app
