@@ -9,7 +9,7 @@ import ServiceManagement
 
 /// How one lyric line replaces the previous one.
 enum TransitionEffect: String, CaseIterable {
-    case none, fade, slideUp, slideDown, scale, typewriter
+    case none, fade, slideUp, slideDown, scale, typewriter, shatter
 
     var title: String {
         switch self {
@@ -19,6 +19,7 @@ enum TransitionEffect: String, CaseIterable {
         case .slideDown: return "下滑"
         case .scale: return "缩放"
         case .typewriter: return "打字机"
+        case .shatter: return "粉碎"
         }
     }
 }
@@ -1153,9 +1154,14 @@ final class LyricView: NSView {
     var effect: TransitionEffect = .slideUp
     var transitionDuration: CFTimeInterval = 0.25
 
-    /// Typing needs a little longer than a fade to read as typing.
+    /// Typing needs a little longer than a fade to read as typing; shattering plays two
+    /// stages (the old line blows away, then the new one slides up).
     private var effectiveDuration: CFTimeInterval {
-        effect == .typewriter ? transitionDuration * 1.6 : transitionDuration
+        switch effect {
+        case .typewriter: return transitionDuration * 1.6
+        case .shatter: return transitionDuration * 4
+        default: return transitionDuration
+        }
     }
 
     override init(frame: NSRect) {
@@ -1202,6 +1208,7 @@ final class LyricView: NSView {
         if newText != text || id != lineID {
             if !text.isEmpty && effect != .none {
                 prev = Snapshot(layout: lay, timeline: timeline, time: songTime, x: textX())
+                pieces = nil
                 transitionStart = now
             } else {
                 prev = nil
@@ -1266,7 +1273,7 @@ final class LyricView: NSView {
         }
         if dirty { lastKaraokeRedraw = now }
         if prev != nil {
-            if now - transitionStart >= effectiveDuration { prev = nil }
+            if now - transitionStart >= effectiveDuration { prev = nil; pieces = nil }
             dirty = true
         }
         if dirty {
@@ -1351,11 +1358,129 @@ final class LyricView: NSView {
         case .scale:
             drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: base * (1 - e), scale: 1 + 0.06 * e)
             drawLine(lay, timeline, songTime, x: x, alpha: base * e, scale: 0.9 + 0.1 * e)
+        case .shatter:
+            // The old line crumbles into confetti that blows away to the upper right; once
+            // most of it is gone the new line slides up (as in 上滑).
+            if pieces == nil { pieces = makePieces(p) }
+            drawShatter(min(1, raw / 0.72), alpha: base)
+            let s = min(1, max(0, (raw - 0.5) / 0.5))
+            if s > 0 {
+                let es = 1 - pow(1 - s, 3)
+                drawLine(lay, timeline, songTime, x: x, dy: -(1 - es) * shift, alpha: base * es)
+            }
         case .typewriter:
             // The new line types over the old one, which stays visible right of the cursor.
             let cursor = typewriterCursor(lay, raw, x0: x)
             drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: base * (1 - e), hideLeftOf: cursor.x1)
             drawLine(lay, timeline, songTime, x: x, alpha: base, typed: raw)
+        }
+    }
+
+    // MARK: shatter (粉碎)
+
+    private struct Piece {
+        let image: CGImage
+        let rect: CGRect       // where the piece sits in the view
+        let delay: CGFloat     // when it breaks loose, as a fraction of the shatter phase
+        let life: CGFloat      // how long it flies, same unit
+        let dx, dy: CGFloat    // total drift (to the right and up)
+        let spin: CGFloat      // radians turned over its flight
+        let flips: CGFloat     // paper-like flips over its flight
+        let phase: CGFloat
+        let nudge: CGFloat     // little shake just before it breaks loose
+    }
+    private var pieces: [Piece]?
+
+    /// Small deterministic random numbers, so a line always shatters the same way.
+    private struct SplitMix {
+        var state: UInt64
+        mutating func next() -> CGFloat {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return CGFloat((z ^ (z >> 31)) >> 11) / CGFloat(1 << 53)
+        }
+    }
+
+    /// Renders the outgoing line once and cuts it into ~3 pt confetti, keeping only pieces
+    /// that contain ink.
+    private func makePieces(_ p: Snapshot) -> [Piece] {
+        let scale = window?.backingScaleFactor ?? 2
+        let w = Int((bounds.width * scale).rounded(.up)), h = Int((bounds.height * scale).rounded(.up))
+        guard w > 0, h > 0,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        ctx.scaleBy(x: scale, y: scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let image = ctx.makeImage(), let data = ctx.data else { return [] }
+        let bytes = data.assumingMemoryBound(to: UInt8.self), bpr = ctx.bytesPerRow
+
+        let cell: CGFloat = 3
+        var found: [(CGRect, CGImage)] = []
+        var minX = CGFloat.infinity, maxX = -CGFloat.infinity
+        let cols = Int((bounds.width / cell).rounded(.up)), rows = Int((bounds.height / cell).rounded(.up))
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let rect = CGRect(x: CGFloat(c) * cell, y: CGFloat(r) * cell, width: cell, height: cell).intersection(bounds)
+                // Bitmap rows run top-down; view y runs bottom-up.
+                let x0 = Int(rect.minX * scale), x1 = min(w, Int((rect.maxX * scale).rounded(.up)))
+                let y0 = max(0, Int(((bounds.height - rect.maxY) * scale).rounded(.down)))
+                let y1 = min(h, Int(((bounds.height - rect.minY) * scale).rounded(.up)))
+                guard x1 > x0, y1 > y0 else { continue }
+                var ink = false
+                scan: for y in y0..<y1 {
+                    for x in x0..<x1 where bytes[y * bpr + x * 4 + 3] > 24 { ink = true; break scan }
+                }
+                guard ink, let crop = image.cropping(to: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)) else { continue }
+                let shown = CGRect(x: CGFloat(x0) / scale, y: bounds.height - CGFloat(y1) / scale,
+                                   width: CGFloat(x1 - x0) / scale, height: CGFloat(y1 - y0) / scale)
+                found.append((shown, crop))
+                minX = min(minX, shown.midX); maxX = max(maxX, shown.midX)
+            }
+        }
+        var rng = SplitMix(state: UInt64(bitPattern: Int64(lineID)) ^ 0xC0FFEE)
+        let span = max(1, maxX - minX)
+        return found.map { rect, crop in
+            // Crumbles from left to right, with some randomness so it looks torn, not wiped.
+            let delay = 0.36 * (rect.midX - minX) / span + rng.next() * 0.14
+            let life = min(1 - delay, 0.45 + rng.next() * 0.2)
+            return Piece(image: crop, rect: rect, delay: delay, life: life,
+                         dx: 24 + rng.next() * 46, dy: 7 + rng.next() * 16,
+                         spin: (rng.next() * 2 - 1) * 3.5, flips: 0.6 + rng.next() * 1.6,
+                         phase: rng.next() * 2 * .pi, nudge: (rng.next() * 2 - 1) * 0.5)
+        }
+    }
+
+    /// `sh` is progress through the shatter phase, 0…1.
+    private func drawShatter(_ sh: CGFloat, alpha base: CGFloat) {
+        guard let pieces, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        for pc in pieces {
+            let q = (sh - pc.delay) / max(0.01, pc.life)
+            if q >= 1 { continue }
+            ctx.saveGState()
+            if q <= 0 {
+                // Still in place; trembles a little right before it breaks loose.
+                let shake = q > -0.15 ? (1 + q / 0.15) * pc.nudge : 0
+                ctx.setAlpha(base)
+                ctx.draw(pc.image, in: pc.rect.offsetBy(dx: shake, dy: -shake * 0.5))
+            } else {
+                let m = pow(q, 1.6)   // blown away, gathering speed
+                let cx = pc.rect.midX + pc.dx * m
+                let cy = pc.rect.midY + pc.dy * m + sin(q * .pi * 2 + pc.phase) * 1.2 * q
+                let size = 1 - 0.35 * q
+                ctx.setAlpha(base * pow(1 - q, 1.3))
+                ctx.translateBy(x: cx, y: cy)
+                ctx.rotate(by: pc.spin * q)
+                ctx.scaleBy(x: size * max(0.15, abs(cos(pc.flips * q * 2 * .pi + pc.phase))), y: size)
+                ctx.draw(pc.image, in: CGRect(x: -pc.rect.width / 2, y: -pc.rect.height / 2,
+                                              width: pc.rect.width, height: pc.rect.height))
+            }
+            ctx.restoreGState()
         }
     }
 
