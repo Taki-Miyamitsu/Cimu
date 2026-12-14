@@ -10,5 +10,7 @@ done
 lipo -create build/LyricsBar-arm64 build/LyricsBar-x86_64 -output "$APP/Contents/MacOS/LyricsBar"
 rm build/LyricsBar-arm64 build/LyricsBar-x86_64
 cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$APP"
 echo "Built $PWD/$APP"

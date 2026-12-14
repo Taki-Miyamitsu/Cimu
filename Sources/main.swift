@@ -7,9 +7,52 @@ import ServiceManagement
 
 // MARK: - Settings
 
+/// How one lyric line replaces the previous one.
+enum TransitionEffect: String, CaseIterable {
+    case none, fade, slideUp, slideDown, scale, typewriter
+
+    var title: String {
+        switch self {
+        case .none: return "无"
+        case .fade: return "淡入淡出"
+        case .slideUp: return "上滑"
+        case .slideDown: return "下滑"
+        case .scale: return "缩放"
+        case .typewriter: return "打字机"
+        }
+    }
+}
+
+/// Karaoke-style progress through the current line.
+enum KaraokeStyle: String, CaseIterable {
+    case off, highlight, reveal
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .highlight: return "逐字高亮"
+        case .reveal: return "逐字浮现"
+        }
+    }
+}
+
+/// The step in which the karaoke progress advances.
+enum KaraokeUnit: String, CaseIterable {
+    case char, word, phrase
+
+    var title: String {
+        switch self {
+        case .char: return "字"
+        case .word: return "词"
+        case .phrase: return "短语"
+        }
+    }
+}
+
 final class Settings {
     static let shared = Settings()
     private let d = UserDefaults.standard
+    static let transitionSpeeds: [(title: String, seconds: Double)] = [("快", 0.15), ("中", 0.25), ("慢", 0.4)]
 
     private init() {
         d.register(defaults: [
@@ -18,7 +61,29 @@ final class Settings {
             "showTranslation": false,
             "showCredits": false,
             "centered": true,
+            "transition": TransitionEffect.slideUp.rawValue,
+            "transitionSpeed": 0.25,
+            "karaoke": KaraokeStyle.highlight.rawValue,
+            "karaokeUnit": KaraokeUnit.char.rawValue,
         ])
+    }
+
+    var transition: TransitionEffect {
+        get { TransitionEffect(rawValue: d.string(forKey: "transition") ?? "") ?? .slideUp }
+        set { d.set(newValue.rawValue, forKey: "transition") }
+    }
+    /// Seconds a line transition takes.
+    var transitionSpeed: Double {
+        get { min(1, max(0.05, d.double(forKey: "transitionSpeed"))) }
+        set { d.set(newValue, forKey: "transitionSpeed") }
+    }
+    var karaoke: KaraokeStyle {
+        get { KaraokeStyle(rawValue: d.string(forKey: "karaoke") ?? "") ?? .highlight }
+        set { d.set(newValue.rawValue, forKey: "karaoke") }
+    }
+    var karaokeUnit: KaraokeUnit {
+        get { KaraokeUnit(rawValue: d.string(forKey: "karaokeUnit") ?? "") ?? .char }
+        set { d.set(newValue.rawValue, forKey: "karaokeUnit") }
     }
 
     var width: CGFloat {
@@ -144,15 +209,30 @@ final class MusicBridge {
 
 // MARK: - LRC parsing
 
+/// Real timing of a word: when the singing reaches `offset` (UTF-16) in the line text.
+struct WordTime: Equatable {
+    let offset: Int
+    let time: Double
+}
+
 struct LyricLine {
     let time: Double
     let text: String
     var translation: String?
+    var words: [WordTime] = []   // real word timing (enhanced LRC / LRCLIB lyricsfile); empty = estimate
+    var end: Double? = nil       // when the singing of this line ends, if the source says so
 }
 
 enum LRC {
+    struct Entry {
+        let time: Double
+        let text: String
+        var words: [WordTime] = []
+        var end: Double? = nil
+    }
+
     private static let timeTag = try! NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]"#)
-    private static let wordTag = try! NSRegularExpression(pattern: #"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>"#)
+    private static let wordTag = try! NSRegularExpression(pattern: #"<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>"#)
     private static let offsetTag = try! NSRegularExpression(pattern: #"^\[offset:\s*([+-]?\d+)\s*\]"#, options: [.caseInsensitive])
     private static let creditPattern = try! NSRegularExpression(
         pattern: #"^\s*[^:：]{1,16}?\s*[:：]"#)
@@ -160,8 +240,19 @@ enum LRC {
                                       "吉他", "贝斯", "鼓", "弦乐", "OP", "SP", "出品", "发行", "企划", "统筹",
                                       "Lyricist", "Composer", "Arranger", "Producer", "Written", "Mixing", "Mastering"]
 
-    static func parse(_ s: String) -> [(time: Double, text: String)] {
-        var out: [(time: Double, text: String)] = []
+    private static func seconds(_ m: NSTextCheckingResult, in ns: NSString) -> Double {
+        let mm = Double(ns.substring(with: m.range(at: 1))) ?? 0
+        let ss = Double(ns.substring(with: m.range(at: 2))) ?? 0
+        var frac = 0.0
+        if m.range(at: 3).location != NSNotFound {
+            let f = ns.substring(with: m.range(at: 3))
+            frac = (Double(f) ?? 0) / pow(10, Double(f.count))
+        }
+        return mm * 60 + ss + frac
+    }
+
+    static func parse(_ s: String) -> [Entry] {
+        var out: [Entry] = []
         var globalOffset = 0.0
         for raw in s.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -174,26 +265,61 @@ enum LRC {
             var pos = 0
             while pos < ns.length,
                   let m = timeTag.firstMatch(in: line, options: .anchored, range: NSRange(location: pos, length: ns.length - pos)) {
-                let mm = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                let ss = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                var frac = 0.0
-                if m.range(at: 3).location != NSNotFound {
-                    let f = ns.substring(with: m.range(at: 3))
-                    frac = (Double(f) ?? 0) / pow(10, Double(f.count))
-                }
-                times.append(mm * 60 + ss + frac)
+                times.append(seconds(m, in: ns))
                 pos = m.range.location + m.range.length
             }
             guard !times.isEmpty else { continue }
-            var text = ns.substring(from: pos)
-            text = wordTag.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
-            text = text.trimmingCharacters(in: .whitespaces)
-            for t in times { out.append((max(0, t - globalOffset), text)) }
+            let (text, words, end) = parseWordTags(ns.substring(from: pos))
+            for t in times {
+                // Word tags are absolute; a line reused at several times shifts with it.
+                let shift = t - times[0] - globalOffset
+                out.append(Entry(time: max(0, t - globalOffset), text: text,
+                                 words: words.map { WordTime(offset: $0.offset, time: max(0, $0.time + shift)) },
+                                 end: end.map { max(0, $0 + shift) }))
+            }
         }
         // Stable sort by time.
         return out.enumerated().sorted { a, b in
             a.element.time == b.element.time ? a.offset < b.offset : a.element.time < b.element.time
         }.map { $0.element }
+    }
+
+    /// Enhanced LRC: "<00:12.34>word <00:12.80>word2 <00:13.50>". Returns the plain text,
+    /// word start offsets (only if at least two words are timed) and a trailing end tag.
+    static func parseWordTags(_ body: String) -> (text: String, words: [WordTime], end: Double?) {
+        let ns = body as NSString
+        let matches = wordTag.matches(in: body, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (body.trimmingCharacters(in: .whitespaces), [], nil) }
+        var text = ""
+        var len = 0
+        var tags: [WordTime] = []
+        var cursor = 0
+        for m in matches {
+            let piece = ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            text += piece
+            len += (piece as NSString).length
+            tags.append(WordTime(offset: len, time: seconds(m, in: ns)))
+            cursor = m.range.location + m.range.length
+        }
+        text += ns.substring(from: cursor)
+        // Trim, moving the offsets along.
+        let tns = text as NSString
+        var lead = 0
+        while lead < tns.length, let u = Unicode.Scalar(tns.character(at: lead)), CharacterSet.whitespaces.contains(u) { lead += 1 }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let n = (trimmed as NSString).length
+        var words: [WordTime] = []
+        var end: Double?
+        for tag in tags {
+            let o = max(0, tag.offset - lead)
+            if o >= n { end = max(end ?? 0, tag.time); continue }
+            if let last = words.last {
+                if o == last.offset || tag.time < last.time { continue }
+            }
+            words.append(WordTime(offset: o, time: tag.time))
+        }
+        if words.count < 2 { words = [] }
+        return (trimmed, words, end)
     }
 
     static func isCredit(_ text: String) -> Bool {
@@ -204,10 +330,11 @@ enum LRC {
         return creditWords.contains { head.localizedCaseInsensitiveContains($0) }
     }
 
-    static func buildLines(lrc: String, tlrc: String?, showCredits: Bool) -> [LyricLine] {
+    static func buildLines(lrc: String, tlrc: String?, lyricsfile: String? = nil, showCredits: Bool) -> [LyricLine] {
         var main = parse(lrc)
         if !showCredits { main = main.filter { !isCredit($0.text) } }
-        var lines = main.map { LyricLine(time: $0.time, text: $0.text, translation: nil) }
+        var lines = main.map { LyricLine(time: $0.time, text: $0.text, translation: nil, words: $0.words, end: $0.end) }
+        if let lf = lyricsfile { LyricsFile.attach(LyricsFile.parse(lf), to: &lines) }
         let trans = (tlrc.map(parse) ?? []).filter { !$0.text.isEmpty && $0.text != "//" }
         if !trans.isEmpty {
             var j = 0
@@ -228,12 +355,474 @@ enum LRC {
     }
 }
 
+// MARK: - LRCLIB "lyricsfile" (word timing)
+
+/// LRCLIB's `lyricsfile` is a small YAML document. Only the subset we need is read:
+///
+///     lines:
+///     - text: The club isn't the best place
+///       start_ms: 9850
+///       end_ms: 12010
+///       words:
+///       - text: 'The '
+///         start_ms: 10023
+///
+/// Anything unexpected invalidates just that line, so the plain LRC path is never affected.
+enum LyricsFile {
+    struct Word { let text: String; let start: Double }
+    struct Line {
+        var text: String?
+        var start: Double?
+        var end: Double?
+        var words: [Word] = []
+        var valid = true
+    }
+
+    static func parse(_ s: String) -> [Line] {
+        var out: [Line] = []
+        var inLines = false
+        var cur: Line?
+        var word: (text: String?, start: Double?)?
+        var lineIndent = -1, wordIndent = -1
+        var expectWords = false
+        var skipDeeperThan = Int.max   // inside an unknown nested block
+
+        func flushWord() {
+            guard let w = word else { return }
+            word = nil
+            if let t = w.text, let st = w.start { cur?.words.append(Word(text: t, start: st)) } else { cur?.valid = false }
+        }
+        func flushLine() {
+            flushWord()
+            if let c = cur, c.valid, c.text != nil, c.start != nil { out.append(c) }
+            cur = nil
+            wordIndent = -1
+            expectWords = false
+        }
+
+        for raw in s.components(separatedBy: "\n") {
+            let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let indent = line.prefix(while: { $0 == " " }).count
+            if !inLines {
+                if indent == 0 && trimmed == "lines:" { inLines = true }
+                continue
+            }
+            var body = Substring(trimmed)
+            let dash = body == "-" || body.hasPrefix("- ")
+            if dash { body = body.dropFirst().drop(while: { $0 == " " }) }
+            if indent == 0 && !dash { break }   // the next top-level key ends the list
+            if indent > skipDeeperThan { continue }
+            skipDeeperThan = .max
+            if lineIndent < 0 {
+                guard dash else { continue }
+                lineIndent = indent
+            }
+
+            let isWordKey: Bool
+            if dash && indent == lineIndent {
+                flushLine()
+                cur = Line()
+                isWordKey = false
+            } else if dash && cur != nil && indent > lineIndent && (expectWords || indent == wordIndent) {
+                if expectWords { wordIndent = indent; expectWords = false }
+                flushWord()
+                word = (nil, nil)
+                isWordKey = true
+            } else if dash {
+                cur?.valid = false   // a list we don't know
+                skipDeeperThan = indent
+                continue
+            } else {
+                isWordKey = word != nil && wordIndent >= 0 && indent > wordIndent
+                if !isWordKey { flushWord() }
+            }
+            guard cur != nil, !body.isEmpty else { continue }
+            guard let colon = body.range(of: ":"),
+                  body[colon.upperBound...].isEmpty || body[colon.upperBound...].hasPrefix(" ") else {
+                cur?.valid = false
+                continue
+            }
+            let key = body[..<colon.lowerBound]
+            let value = body[colon.upperBound...].trimmingCharacters(in: .whitespaces)
+
+            if isWordKey {
+                switch key {
+                case "text": if let v = scalar(value) { word?.text = v } else { cur?.valid = false }
+                case "start_ms": word?.start = Double(value).map { $0 / 1000 }
+                default: if value.isEmpty { skipDeeperThan = indent }
+                }
+            } else {
+                if value.isEmpty && key != "words" { expectWords = false; wordIndent = -1 }
+                switch key {
+                case "text": if let v = scalar(value) { cur?.text = v } else { cur?.valid = false }
+                case "start_ms": cur?.start = Double(value).map { $0 / 1000 }
+                case "end_ms": cur?.end = Double(value).map { $0 / 1000 }
+                case "words":
+                    if value.isEmpty { expectWords = true; wordIndent = -1 } else if value != "[]" { cur?.valid = false }
+                default: if value.isEmpty { skipDeeperThan = indent }
+                }
+            }
+        }
+        flushLine()
+        return out
+    }
+
+    /// Plain, 'single-quoted' or "double-quoted" one-line YAML scalar; nil if unsupported.
+    static func scalar(_ v: String) -> String? {
+        if v.hasPrefix("'") {
+            guard v.count >= 2, v.hasSuffix("'") else { return nil }
+            let inner = v.dropFirst().dropLast()
+            // A lone quote inside means the scalar continues on another line.
+            if inner.replacingOccurrences(of: "''", with: "").contains("'") { return nil }
+            return inner.replacingOccurrences(of: "''", with: "'")
+        }
+        if v.hasPrefix("\"") {
+            var out = ""
+            var it = v.dropFirst().makeIterator()
+            while let c = it.next() {
+                if c == "\"" { return it.next() == nil ? out : nil }
+                guard c == "\\" else { out.append(c); continue }
+                guard let e = it.next() else { return nil }
+                switch e {
+                case "n": out.append("\n")
+                case "t": out.append("\t")
+                case "\"", "\\", "/", " ": out.append(e)
+                case "x", "u", "U":
+                    let n = e == "x" ? 2 : e == "u" ? 4 : 8
+                    var hex = ""
+                    for _ in 0..<n { if let h = it.next() { hex.append(h) } }
+                    guard let code = UInt32(hex, radix: 16), let u = Unicode.Scalar(code) else { return nil }
+                    out.unicodeScalars.append(u)
+                default: return nil
+                }
+            }
+            return nil   // unterminated
+        }
+        if v.hasPrefix("|") || v.hasPrefix(">") || v.hasPrefix("&") || v.hasPrefix("*") || v.hasPrefix("!") { return nil }
+        if let r = v.range(of: " #") { return String(v[..<r.lowerBound]).trimmingCharacters(in: .whitespaces) }
+        return v
+    }
+
+    /// Letters and digits only, for matching texts that differ in spacing or punctuation.
+    private static func alnum(_ s: String) -> [(scalar: Unicode.Scalar, offset: Int)] {
+        var out: [(Unicode.Scalar, Int)] = []
+        var o = 0
+        for u in s.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(u) { out.append((u, o)) }
+            o += u.utf16.count
+        }
+        return out
+    }
+
+    private static func key(_ a: [(scalar: Unicode.Scalar, offset: Int)]) -> String {
+        var s = String.UnicodeScalarView()
+        s.append(contentsOf: a.map(\.scalar))
+        return LyricsFetcher.simplified(String(s)).lowercased()
+    }
+
+    /// Gives each LRC line the end time and, where it has real word timing, the word start
+    /// times of the matching lyricsfile line (same text, start within 1.5 s).
+    static func attach(_ lf: [Line], to lines: inout [LyricLine]) {
+        guard !lf.isEmpty else { return }
+        let prepared = lf.map { l -> (line: Line, chars: [(scalar: Unicode.Scalar, wordIndex: Int)], key: String) in
+            var chars: [(Unicode.Scalar, Int)] = []
+            if l.words.isEmpty {
+                chars = alnum(l.text ?? "").map { ($0.scalar, 0) }
+            } else {
+                for (i, w) in l.words.enumerated() { chars += alnum(w.text).map { ($0.scalar, i) } }
+            }
+            var s = String.UnicodeScalarView()
+            s.append(contentsOf: chars.map(\.0))
+            return (l, chars.map { (scalar: $0.0, wordIndex: $0.1) }, LyricsFetcher.simplified(String(s)).lowercased())
+        }
+        for i in lines.indices where !lines[i].text.isEmpty {
+            let mine = alnum(lines[i].text)
+            guard !mine.isEmpty else { continue }
+            let k = key(mine)
+            let t = lines[i].time
+            guard let m = prepared.filter({ abs(($0.line.start ?? -99) - t) <= 1.5 && $0.key == k && $0.chars.count == mine.count })
+                .min(by: { abs($0.line.start! - t) < abs($1.line.start! - t) }) else { continue }
+            let delta = t - m.line.start!
+            if lines[i].end == nil, let e = m.line.end, e > m.line.start! { lines[i].end = e + delta }
+            guard lines[i].words.isEmpty, m.line.words.count >= 2 else { continue }
+            var words: [WordTime] = []
+            var lastWord = -1
+            for (j, c) in m.chars.enumerated() where c.wordIndex != lastWord {
+                lastWord = c.wordIndex
+                let time = m.line.words[c.wordIndex].start + delta
+                if let prev = words.last, time < prev.time { continue }
+                words.append(WordTime(offset: words.isEmpty ? 0 : mine[j].offset, time: time))
+            }
+            if words.count >= 2 { lines[i].words = words }
+        }
+    }
+}
+
+// MARK: - Karaoke timing
+
+/// When the singing reaches each point of one lyric line.
+final class LineTimeline {
+    let length: Int             // UTF-16 length of the original lyric (translation excluded)
+    let start: Double
+    let end: Double
+    let knotOffsets: [Int]      // grapheme boundaries 0…length
+    let knotTimes: [Double]     // when the singing reaches each boundary (non-decreasing)
+    let unitOffsets: [Int]      // where each 词 / 短语 starts; empty for 字 (continuous)
+    let unitTimes: [Double]
+    static let unitFade = 0.12  // a word / phrase fades in over this long
+
+    init(length: Int, knotOffsets: [Int], knotTimes: [Double], unitOffsets: [Int]) {
+        self.length = length
+        self.knotOffsets = knotOffsets
+        self.knotTimes = knotTimes
+        self.start = knotTimes.first ?? 0
+        self.end = knotTimes.last ?? 0
+        self.unitOffsets = unitOffsets
+        self.unitTimes = unitOffsets.map { o in
+            var lo = 0, hi = knotOffsets.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if knotOffsets[mid] <= o { lo = mid } else { hi = mid - 1 }
+            }
+            return knotTimes[lo]
+        }
+    }
+
+    /// Fractional UTF-16 position of the singing at song time `t`.
+    func position(at t: Double) -> Double {
+        guard let first = knotTimes.first, t > first else { return 0 }
+        let n = knotTimes.count
+        if t >= knotTimes[n - 1] { return Double(length) }
+        var lo = 0, hi = n - 1   // last index with time <= t
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if knotTimes[mid] <= t { lo = mid } else { hi = mid - 1 }
+        }
+        let t0 = knotTimes[lo], t1 = knotTimes[lo + 1]
+        let f = t1 > t0 ? (t - t0) / (t1 - t0) : 1
+        return Double(knotOffsets[lo]) + f * Double(knotOffsets[lo + 1] - knotOffsets[lo])
+    }
+
+    /// 0…1 brightness of unit `i` at time `t` (eased fade-in starting when it is reached).
+    func unitAlpha(_ i: Int, at t: Double) -> Double {
+        let x = min(1, max(0, (t - unitTimes[i]) / Self.unitFade))
+        return x * x * (3 - 2 * x)
+    }
+}
+
+enum Karaoke {
+    static func isCJK(_ u: Unicode.Scalar) -> Bool {
+        let v = u.value
+        return (0x3040...0x30FF).contains(v) || (0x3400...0x9FFF).contains(v) || (0xAC00...0xD7AF).contains(v)
+            || (0xF900...0xFAFF).contains(v) || (0x20000...0x2FA1F).contains(v)
+    }
+
+    static func containsCJK(_ s: String) -> Bool { s.unicodeScalars.contains(where: isCJK) }
+
+    /// UTF-16 offsets of the grapheme boundaries, 0…length.
+    static func graphemes(_ s: String) -> [Int] {
+        var b = [0]
+        var o = 0
+        for c in s { o += c.utf16.count; b.append(o) }
+        return b
+    }
+
+    private static let vowels = Set("aeiouyàáâãäåèéêëìíîïòóôõöøùúûüýÿæœаеёиоуыэюяіїє")
+    private static let apostrophes: Set<Character> = ["'", "’"]
+    private static let openers: Set<Character> = ["(", "[", "{", "（", "「", "『", "《", "〈", "【", "“", "‘"]
+
+    /// Rough syllable count of a Latin word (vowel groups, minus a silent final e).
+    static func syllables(_ word: String) -> Double {
+        let w = word.lowercased().filter { !apostrophes.contains($0) }
+        if w.allSatisfy(\.isNumber) { return max(1, Double(w.count) * 0.7) }
+        var groups = 0
+        var inVowel = false
+        for c in w {
+            let v = vowels.contains(c)
+            if v && !inVowel { groups += 1 }
+            inVowel = v
+        }
+        if groups == 0 {
+            // No Latin/Cyrillic vowels (e.g. bopomofo, Thai): ~3 letters per syllable.
+            return w.contains(where: { $0.isASCII }) ? 1 : max(1, (Double(w.count) / 3).rounded(.up))
+        }
+        if groups >= 2, w.hasSuffix("e"), !w.hasSuffix("le"), w.count >= 3,
+           !vowels.contains(w[w.index(w.endIndex, offsetBy: -2)]) {
+            groups -= 1
+        }
+        return Double(groups)
+    }
+
+    private enum Kind { case cjk, letter, sep }
+
+    /// Grapheme boundaries and how long (relative) each grapheme takes to sing:
+    /// a CJK character ≈ 1, a Latin word ≈ its syllables spread over its letters,
+    /// spaces and punctuation ≈ 0 (a short breath between CJK phrases).
+    static func weights(_ text: String) -> (boundaries: [Int], weights: [Double]) {
+        let chars = Array(text)
+        let b = graphemes(text)
+        var kinds: [Kind] = chars.map { c in
+            guard let u = c.unicodeScalars.first else { return .sep }
+            if isCJK(u) { return .cjk }
+            return CharacterSet.alphanumerics.contains(u) ? .letter : .sep
+        }
+        for i in chars.indices where apostrophes.contains(chars[i]) && i > 0 && i + 1 < chars.count
+            && kinds[i - 1] == .letter && kinds[i + 1] == .letter {
+            kinds[i] = .letter
+        }
+        var w = [Double](repeating: 0, count: chars.count)
+        var i = 0
+        while i < chars.count {
+            var j = i
+            while j < chars.count && kinds[j] == kinds[i] && kinds[i] != .cjk { j += 1 }
+            switch kinds[i] {
+            case .cjk:
+                w[i] = 1
+                j = i + 1
+            case .letter:
+                let s = syllables(String(chars[i..<j]))
+                for k in i..<j { w[k] = s / Double(j - i) }
+            case .sep:
+                let interior = i > 0 && j < chars.count
+                let nearCJK = (i > 0 && kinds[i - 1] == .cjk) || (j < chars.count && kinds[j] == .cjk)
+                if interior && nearCJK { for k in i..<j { w[k] = 0.3 / Double(j - i) } }
+            }
+            i = j
+        }
+        return (b, w)
+    }
+
+    /// UTF-16 offsets where each display unit starts (always begins with 0); empty for 字.
+    static func units(_ text: String, _ unit: KaraokeUnit) -> [Int] {
+        let chars = Array(text)
+        guard unit != .char, !chars.isEmpty else { return [] }
+        let b = graphemes(text)
+        func isSpace(_ c: Character) -> Bool { c.isWhitespace }
+        func isPunct(_ c: Character) -> Bool {
+            guard !apostrophes.contains(c), c != "-" else { return false }
+            return c.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0) }
+        }
+        var starts: [Int] = []   // grapheme indices
+        let cjk = containsCJK(text)
+        if unit == .word && cjk {
+            let ns = text as NSString
+            var offs: [Int] = []
+            ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byWords) { sub, r, _, _ in
+                if let sub, !sub.trimmingCharacters(in: .whitespaces).isEmpty { offs.append(r.location) }
+            }
+            starts = offs.compactMap { o in b.firstIndex(of: o) }
+        } else {
+            // Units start at the first non-separator after a separator run.
+            let sep: (Character) -> Bool = (unit == .word || cjk) ? { isSpace($0) || isPunct($0) } : isPunct
+            var prevSep = true
+            for (k, c) in chars.enumerated() {
+                let s = sep(c)
+                if !s && prevSep { starts.append(k) }
+                prevSep = s
+            }
+            if unit == .phrase && !cjk {
+                // Latin phrases without punctuation: chunks of about three words.
+                var out: [Int] = []
+                for (n, s) in starts.enumerated() {
+                    let e = n + 1 < starts.count ? starts[n + 1] : chars.count
+                    var words: [Int] = []
+                    var prevSpace = true
+                    for k in s..<e {
+                        if !isSpace(chars[k]) && prevSpace { words.append(k) }
+                        prevSpace = isSpace(chars[k])
+                    }
+                    guard !words.isEmpty else { continue }
+                    let chunks = max(1, Int((Double(words.count) / 3.5).rounded(.up)))
+                    for c in 0..<chunks { out.append(words[c * words.count / chunks]) }
+                }
+                starts = out
+            }
+        }
+        // Opening brackets / quotes belong to the unit they open.
+        starts = starts.map { s in
+            var s = s
+            while s > 0 && openers.contains(chars[s - 1]) { s -= 1 }
+            return s
+        }
+        var result = [0]
+        for s in starts.sorted() where s > 0 && s < chars.count && b[s] > result.last! { result.append(b[s]) }
+        return result
+    }
+
+    /// Builds the timeline of a line sung from `start` to `end`. Real word timing pins the
+    /// word starts; between pins (or across the whole line) time is spread by weight.
+    static func timeline(text: String, words: [WordTime], start: Double, end: Double, hasEnd: Bool,
+                         unit: KaraokeUnit) -> LineTimeline? {
+        let len = (text as NSString).length
+        guard len > 0 else { return nil }
+        let (b, w) = weights(text)
+        func boundary(_ o: Int) -> Int {   // index of the last boundary <= o
+            var lo = 0, hi = b.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if b[mid] <= o { lo = mid } else { hi = mid - 1 }
+            }
+            return lo
+        }
+        func weight(_ k0: Int, _ k1: Int) -> Double { k1 > k0 ? w[k0..<k1].reduce(0, +) : 0 }
+
+        // Anchors: (grapheme boundary index, time).
+        var anchors: [(k: Int, t: Double)] = []
+        var pins: [(k: Int, t: Double)] = []
+        for word in words where word.offset >= 0 && word.offset < len {
+            let k = boundary(word.offset)
+            let t = max(word.time, pins.last?.t ?? -Double.infinity)
+            if let last = pins.last, last.k == k { continue }
+            pins.append((k, t))
+        }
+        var lineEnd = end
+        if let first = pins.first, let last = pins.last {
+            if first.k > 0 {
+                // Text before the first timed word: sung from the line start if it has any weight.
+                anchors.append((0, weight(0, first.k) > 0 ? min(start, first.t) : first.t))
+            }
+            anchors += pins
+            if !hasEnd {
+                // The last word ends about as fast as the others went.
+                let done = weight(first.k, last.k)
+                var rate = 0.3
+                if pins.count >= 2, done > 0 { rate = min(0.6, max(0.12, (last.t - first.t) / done)) }
+                let est = last.t + max(0.2, weight(last.k, w.count) * rate)
+                lineEnd = end > last.t + 0.2 ? min(est, end) : est
+            }
+            lineEnd = max(lineEnd, last.t)
+        } else {
+            anchors = [(0, start)]
+            lineEnd = max(end, start)
+        }
+        anchors.append((w.count, max(lineEnd, anchors.last!.t)))
+
+        var times = [Double](repeating: anchors[0].t, count: b.count)
+        for a in 0..<(anchors.count - 1) {
+            let (k0, t0) = anchors[a], (k1, t1) = anchors[a + 1]
+            guard k1 > k0 else { continue }
+            let total = weight(k0, k1)
+            var cum = 0.0
+            for k in k0..<k1 {
+                times[k] = t0 + (total > 0 ? cum / total : 0) * (t1 - t0)
+                cum += w[k]
+            }
+            times[k1] = t1
+        }
+        return LineTimeline(length: len, knotOffsets: b, knotTimes: times, unitOffsets: units(text, unit))
+    }
+}
+
 // MARK: - Lyrics fetching (LRCLIB + NetEase), with disk cache
 
 struct RawLyrics: Codable {
     let source: String
     let lrc: String
     let tlrc: String?
+    /// LRCLIB's `lyricsfile` (word timing), when it has any. Optional so older cache files still decode.
+    var lyricsfile: String? = nil
 }
 
 final class LyricsFetcher {
@@ -336,6 +925,15 @@ final class LyricsFetcher {
         return p.trimmingCharacters(in: .whitespaces)
     }
 
+    /// Normalized titles match when equal, or when one contains the other and the shorter
+    /// is long enough not to match by accident (e.g. "多年後 - 八大…片尾曲" vs "多年後").
+    static func titlesMatch(_ a: String, _ b: String) -> Bool {
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+        return short.count >= 3 && long.hasPrefix(short)
+    }
+
     static func simplified(_ s: String) -> String {
         s.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? s
     }
@@ -371,7 +969,13 @@ final class LyricsFetcher {
         if t.duration > 0 { items.append(("duration", String(Int(t.duration.rounded())))) }
         guard let obj = await getJSON(url("https://lrclib.net/api/get", items)) as? [String: Any],
               let s = obj["syncedLyrics"] as? String, !LRC.parse(s).isEmpty else { return nil }
-        return RawLyrics(source: "LRCLIB", lrc: s, tlrc: nil)
+        return RawLyrics(source: "LRCLIB", lrc: s, tlrc: nil, lyricsfile: Self.wordSync(obj))
+    }
+
+    /// The lyricsfile, only when LRCLIB says it has word-level timing.
+    private static func wordSync(_ o: [String: Any]) -> String? {
+        guard (o["hasWordSync"] as? Bool) == true, let f = o["lyricsfile"] as? String, !f.isEmpty else { return nil }
+        return f
     }
 
     private func lrclibSearch(_ t: TrackInfo) async -> RawLyrics? {
@@ -384,20 +988,22 @@ final class LyricsFetcher {
         ]
         for (q, maxDiff, _) in queries {
             guard let arr = await getJSON(url("https://lrclib.net/api/search", q)) as? [[String: Any]] else { continue }
-            let cands = arr.compactMap { o -> (diff: Double, lrc: String)? in
+            let cands = arr.compactMap { o -> (diff: Double, lrc: String, wordSync: String?)? in
                 guard let s = o["syncedLyrics"] as? String, !s.isEmpty else { return nil }
                 let d = (o["duration"] as? NSNumber)?.doubleValue ?? 0
                 let diff = t.duration > 0 ? abs(d - t.duration) : 0
                 guard diff <= maxDiff else { return nil }
                 let name = Self.norm(Self.cleanTitle(o["trackName"] as? String ?? ""))
                 let art = Self.norm(o["artistName"] as? String ?? "")
-                let titleOK = !nTitle.isEmpty && (name == nTitle || name.contains(nTitle) || nTitle.contains(name) && !name.isEmpty)
+                let titleOK = Self.titlesMatch(name, nTitle)
                 let artistOK = !nArtist.isEmpty && !art.isEmpty && (art.contains(nArtist) || nArtist.contains(art))
-                guard artistOK || (titleOK && diff <= 1.5) else { return nil }
-                return (diff, s)
+                // The title must always match: the same singer often has several songs of
+                // nearly the same length.
+                guard titleOK, artistOK || diff <= 1.5 else { return nil }
+                return (diff, s, Self.wordSync(o))
             }.sorted { $0.diff < $1.diff }
             if let best = cands.first(where: { Self.isUsable(RawLyrics(source: "", lrc: $0.lrc, tlrc: nil)) }) {
-                return RawLyrics(source: "LRCLIB", lrc: best.lrc, tlrc: nil)
+                return RawLyrics(source: "LRCLIB", lrc: best.lrc, tlrc: nil, lyricsfile: best.wordSync)
             }
         }
         return nil
@@ -431,7 +1037,9 @@ final class LyricsFetcher {
                 // Title + duration alone is too weak: common titles ("Years Later") collide.
                 // Artists written differently ("Jay Chou" vs 周杰伦) are handled by the
                 // Apple storefront lookup, which retries with the original-language names.
-                guard artistMatch, dd <= 3 else { continue }
+                // Both must match: same singer + similar length alone picked the wrong song
+                // (牽掛 -> 说分手的人也会难过, 2.8 s apart).
+                guard artistMatch, titleMatch, dd <= 3 else { continue }
                 let score = dd - (titleMatch ? 2 : 0) - (artistMatch ? 3 : 0) + Double(rank) * 0.02
                 if best == nil || score < best!.score { best = (score, id) }
             }
@@ -448,29 +1056,107 @@ final class LyricsFetcher {
 
 // MARK: - The view inside the status item
 
+/// One line of text laid out once (CTLine), with the x position of every UTF-16 offset.
+/// Drawing reuses the line every frame; its color comes from the context's fill color.
+final class TextLayout {
+    let text: String
+    let line: CTLine
+    let size: NSSize
+    let baseline: CGFloat      // from the bottom of the line box
+    let xs: [CGFloat]          // x of each UTF-16 offset 0…length
+    let boundaries: [Int]      // grapheme boundaries (typewriter steps)
+
+    init(text: String, font: NSFont) {
+        self.text = text
+        let a = NSAttributedString(string: text, attributes: [
+            .font: font, NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true])
+        size = a.size()
+        baseline = size.height - Self.baselineFromTop(a, font: font)
+        let ct = CTLineCreateWithAttributedString(a)
+        line = ct
+        let n = (text as NSString).length
+        xs = (0...n).map { CTLineGetOffsetForStringIndex(ct, $0, nil) }
+        boundaries = Karaoke.graphemes(text)
+    }
+
+    var length: Int { xs.count - 1 }
+
+    /// Where string drawing (TextKit) puts the baseline, so CTLine drawing lands on the same
+    /// pixels: it rounds, and fallback fonts (e.g. CJK) can move it.
+    private static func baselineFromTop(_ a: NSAttributedString, font: NSFont) -> CGFloat {
+        let storage = NSTextStorage(attributedString: a)
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 100_000, height: 1000))
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        guard manager.numberOfGlyphs > 0 else { return manager.defaultBaselineOffset(for: font) }
+        return manager.location(forGlyphAt: 0).y
+    }
+
+    /// x of a fractional UTF-16 position.
+    func x(at pos: Double) -> CGFloat {
+        let p = min(max(0, pos), Double(length))
+        let i = Int(p)
+        if i >= length { return xs[length] }
+        return xs[i] + CGFloat(p - Double(i)) * (xs[i + 1] - xs[i])
+    }
+
+    func draw(in ctx: CGContext, at p: CGPoint) {
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: p.x, y: p.y + baseline)
+        CTLineDraw(line, ctx)
+    }
+}
+
 final class LyricView: NSView {
     enum Scroll {
-        case synced(Double)   // 0…1 progress through the sung part of the line
-        case marquee          // constant-speed loop, for titles / unsynced text
+        case synced(LineTimeline?, Double)   // timeline of the original lyric (nil = nothing to sync), song time
+        case marquee                         // constant-speed loop, for titles / unsynced text
     }
 
     private var text = ""
-    private var attr = NSAttributedString()
-    private var textSize = NSSize.zero
+    private var lineID = Int.min
+    private var lay = TextLayout(text: "", font: NSFont.menuBarFont(ofSize: 0))
+    private var timeline: LineTimeline?
+    private var songTime = 0.0
     private var offset: CGFloat = 0
     private var textSetAt: CFTimeInterval = 0
     private var dimmed = false
+    private var lastKaraokeSig: Int?
+    private var lastKaraokeRedraw: CFTimeInterval = 0
 
-    private var prev: (attr: NSAttributedString, size: NSSize, x: CGFloat)?
+    private struct Snapshot {
+        let layout: TextLayout
+        let timeline: LineTimeline?
+        let time: Double
+        let x: CGFloat
+    }
+    private var prev: Snapshot?
     private var transitionStart: CFTimeInterval = 0
-    private let transitionDuration: CFTimeInterval = 0.22
+    private var frameTime: CFTimeInterval = 0   // `now` of the latest update, used by draw
 
     private let fadeMask = CAGradientLayer()
     private let pad: CGFloat = 4
     private let fade: CGFloat = 10
+    private let black = CGColor(gray: 0, alpha: 1)
+    private var gradients: [CGFloat: CGGradient] = [:]
+    // labelColor resolved for the current (light / dark) menu bar appearance.
+    private var textColor: CGColor?
+    private var textColorFor: NSAppearance.Name?
 
-    var font: NSFont = NSFont.menuBarFont(ofSize: 0) { didSet { rebuildAttr(); needsDisplay = true } }
+    var font: NSFont = NSFont.menuBarFont(ofSize: 0) {
+        didSet { lay = TextLayout(text: text, font: font); lastKaraokeSig = nil; needsDisplay = true }
+    }
     var centered = false { didSet { needsDisplay = true } }
+    var karaoke: KaraokeStyle = .highlight { didSet { lastKaraokeSig = nil; needsDisplay = true } }
+    var effect: TransitionEffect = .slideUp
+    var transitionDuration: CFTimeInterval = 0.25
+
+    /// Typing needs a little longer than a fade to read as typing.
+    private var effectiveDuration: CFTimeInterval {
+        effect == .typewriter ? transitionDuration * 1.6 : transitionDuration
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -490,37 +1176,72 @@ final class LyricView: NSView {
         updateMask(force: true)
     }
 
-    private var innerWidth: CGFloat { max(1, bounds.width - pad * 2) }
-
-    private func rebuildAttr() {
-        attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
-        textSize = attr.size()
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        textColor = nil
+        needsDisplay = true
     }
 
-    /// Called every frame by the controller.
-    func update(text newText: String, scroll: Scroll, dimmed newDimmed: Bool, now: CFTimeInterval) {
+    private func labelColor() -> CGColor {
+        let appearance = effectiveAppearance
+        if let c = textColor, textColorFor == appearance.name { return c }
+        var c = NSColor.labelColor.cgColor
+        appearance.performAsCurrentDrawingAppearance { c = NSColor.labelColor.cgColor }
+        textColor = c
+        textColorFor = appearance.name
+        return c
+    }
+
+    private var innerWidth: CGFloat { max(1, bounds.width - pad * 2) }
+
+    /// Called every frame by the controller. `id` identifies the lyric line, so a repeated
+    /// line still counts as a new one.
+    func update(text newText: String, id: Int = 0, scroll: Scroll, dimmed newDimmed: Bool, now: CFTimeInterval) {
         var dirty = false
-        if newText != text {
-            if !text.isEmpty {
-                prev = (attr, textSize, textX())
+        frameTime = now
+        if newText != text || id != lineID {
+            if !text.isEmpty && effect != .none {
+                prev = Snapshot(layout: lay, timeline: timeline, time: songTime, x: textX())
                 transitionStart = now
+            } else {
+                prev = nil
             }
             text = newText
-            rebuildAttr()
+            lineID = id
+            lay = TextLayout(text: newText, font: font)
             offset = 0
             textSetAt = now
+            lastKaraokeSig = nil
             dirty = true
         }
         if newDimmed != dimmed { dimmed = newDimmed; dirty = true }
+        switch scroll {
+        case let .synced(tl, t):
+            if tl !== timeline { dirty = true; lastKaraokeSig = nil }
+            timeline = tl
+            songTime = t
+        case .marquee:
+            if timeline != nil { dirty = true }
+            timeline = nil
+        }
 
-        let overflow = max(0, textSize.width - innerWidth)
+        let overflow = max(0, lay.size.width - innerWidth)
         var newOffset: CGFloat = 0
         if overflow > 0 {
             switch scroll {
-            case .synced(let p):
-                // Keep the currently-sung point ~40% from the left edge.
-                let sungX = CGFloat(p) * textSize.width
-                newOffset = min(max(0, sungX - innerWidth * 0.4), overflow)
+            case let .synced(tl, t):
+                guard let tl else { break }
+                // Keep the currently-sung point (the same one the karaoke highlight uses)
+                // ~40% from the left edge. A translation after the original scrolls into
+                // view as the line goes on, without pushing the sung point off-screen.
+                let sungX = lay.x(at: tl.position(at: t))
+                var target = sungX
+                let transW = lay.size.width - lay.xs[min(tl.length, lay.length)]
+                if transW > 0, tl.end > tl.start {
+                    target += transW * CGFloat(min(1, max(0, (t - tl.start) / (tl.end - tl.start))))
+                }
+                newOffset = min(max(0, target - innerWidth * 0.4), overflow)
+                if karaoke != .off { newOffset = min(newOffset, max(0, sungX - innerWidth * 0.15)) }
             case .marquee:
                 let speed: CGFloat = 30, hold = 1.8
                 let travel = Double(overflow / speed)
@@ -534,8 +1255,18 @@ final class LyricView: NSView {
             offset = newOffset
             dirty = true
         }
+        if karaoke != .off, let tl = timeline {
+            // Every redraw also re-snapshots the status item for other displays' menu bars,
+            // so karaoke progress alone redraws at most ~30 times a second.
+            let sig = karaokeSignature(tl)
+            if sig != lastKaraokeSig && (dirty || lastKaraokeSig == nil || now - lastKaraokeRedraw >= 1.0 / 32) {
+                lastKaraokeSig = sig
+                dirty = true
+            }
+        }
+        if dirty { lastKaraokeRedraw = now }
         if prev != nil {
-            if now - transitionStart >= transitionDuration { prev = nil }
+            if now - transitionStart >= effectiveDuration { prev = nil }
             dirty = true
         }
         if dirty {
@@ -544,15 +1275,40 @@ final class LyricView: NSView {
         }
     }
 
+    /// Changes whenever the karaoke drawing would change (so idle frames don't redraw).
+    private func karaokeSignature(_ tl: LineTimeline) -> Int {
+        if tl.unitOffsets.isEmpty {
+            // A full point per step: the edge is a ~12 pt soft ramp, so this looks continuous
+            // while redrawing far less often than every frame.
+            return Int(charEdge(lay, tl, songTime).rounded())
+        }
+        var full = 0, fading = 0.0
+        for i in tl.unitOffsets.indices {
+            let a = tl.unitAlpha(i, at: songTime)
+            if a >= 1 { full += 1 } else if a > 0 { fading += a * Double(i + 1) }
+        }
+        return full * 1_000_000 + Int(fading * 1000)
+    }
+
+    private var softEdge: CGFloat { max(6, font.pointSize * 0.9) }
+
+    /// Center of the soft lit/unlit boundary (relative to the text origin) in 字 mode. It
+    /// drifts by half the edge width over the line so nothing is lit at the start and
+    /// everything is lit at the end.
+    private func charEdge(_ l: TextLayout, _ tl: LineTimeline, _ t: Double) -> CGFloat {
+        let pos = tl.position(at: t)
+        return l.x(at: pos) + softEdge * CGFloat(pos / Double(max(1, tl.length)) - 0.5)
+    }
+
     private func textX() -> CGFloat {
-        let overflow = textSize.width - innerWidth
+        let overflow = lay.size.width - innerWidth
         if overflow > 0 { return pad - offset }
-        return centered ? (bounds.width - textSize.width) / 2 : pad
+        return centered ? (bounds.width - lay.size.width) / 2 : pad
     }
 
     private var lastMaskState: (Bool, Bool, CGFloat)?
     private func updateMask(force: Bool) {
-        let overflow = max(0, textSize.width - innerWidth)
+        let overflow = max(0, lay.size.width - innerWidth)
         let left = overflow > 0 && offset > 0.5
         let right = overflow > 0 && offset < overflow - 0.5
         let state = (left, right, bounds.width)
@@ -571,31 +1327,140 @@ final class LyricView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let baseAlpha: CGFloat = dimmed ? 0.5 : 1
-        let now = CACurrentMediaTime()
-        var e: CGFloat = 1
-        if prev != nil {
-            let t = min(1, (now - transitionStart) / transitionDuration)
-            e = CGFloat(1 - pow(1 - t, 3))   // ease-out
+        let base: CGFloat = dimmed ? 0.5 : 1
+        let x = textX()
+        guard let p = prev else {
+            drawLine(lay, timeline, songTime, x: x, alpha: base)
+            return
         }
+        let raw = CGFloat(min(1, max(0, (frameTime - transitionStart) / effectiveDuration)))
+        let e = 1 - pow(1 - raw, 3)   // ease-out
         let shift: CGFloat = 5
-
-        // Fresh attributed strings so labelColor resolves for the current appearance.
-        func draw(_ a: NSAttributedString, size: NSSize, x: CGFloat, dy: CGFloat, alpha: CGFloat) {
-            let s = NSMutableAttributedString(attributedString: a)
-            s.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: s.length))
-            ctx.saveGState()
-            ctx.setAlpha(alpha)
-            let y = (bounds.height - size.height) / 2 + dy
-            s.draw(at: NSPoint(x: x, y: y.rounded()))
-            ctx.restoreGState()
+        switch effect {
+        case .none:
+            drawLine(lay, timeline, songTime, x: x, alpha: base)
+        case .fade:
+            drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: base * (1 - e))
+            drawLine(lay, timeline, songTime, x: x, alpha: base * e)
+        case .slideUp:
+            drawLine(p.layout, p.timeline, p.time, x: p.x, dy: e * shift, alpha: base * (1 - e))
+            drawLine(lay, timeline, songTime, x: x, dy: -(1 - e) * shift, alpha: base * e)
+        case .slideDown:
+            drawLine(p.layout, p.timeline, p.time, x: p.x, dy: -e * shift, alpha: base * (1 - e))
+            drawLine(lay, timeline, songTime, x: x, dy: (1 - e) * shift, alpha: base * e)
+        case .scale:
+            drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: base * (1 - e), scale: 1 + 0.06 * e)
+            drawLine(lay, timeline, songTime, x: x, alpha: base * e, scale: 0.9 + 0.1 * e)
+        case .typewriter:
+            // The new line types over the old one, which stays visible right of the cursor.
+            let cursor = typewriterCursor(lay, raw, x0: x)
+            drawLine(p.layout, p.timeline, p.time, x: p.x, alpha: base * (1 - e), hideLeftOf: cursor.x1)
+            drawLine(lay, timeline, songTime, x: x, alpha: base, typed: raw)
         }
+    }
 
-        if let p = prev {
-            draw(p.attr, size: p.size, x: p.x, dy: e * shift, alpha: baseAlpha * (1 - e))
+    /// Draws one line. Karaoke and typewriter effects are applied as alpha masks
+    /// (destination-in) over the text inside a transparency layer.
+    private func drawLine(_ l: TextLayout, _ tl: LineTimeline?, _ t: Double, x: CGFloat, dy: CGFloat = 0,
+                          alpha: CGFloat, scale: CGFloat = 1, typed: CGFloat? = nil, hideLeftOf: CGFloat? = nil) {
+        guard alpha > 0.004, !l.text.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        if scale != 1 {
+            let v0 = max(x, pad), v1 = min(x + l.size.width, bounds.width - pad)
+            let cx = v1 > v0 ? (v0 + v1) / 2 : bounds.midX
+            ctx.translateBy(x: cx, y: bounds.midY)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -cx, y: -bounds.midY)
         }
-        draw(attr, size: textSize, x: textX(), dy: -(1 - e) * shift, alpha: baseAlpha * e)
+        ctx.setAlpha(alpha)
+        let backing = window?.backingScaleFactor ?? 2
+        let y = (((bounds.height - l.size.height) / 2 + dy) * backing).rounded() / backing
+        ctx.setFillColor(labelColor())
+        let kara = karaoke != .off ? tl : nil
+        guard kara != nil || typed != nil || hideLeftOf != nil else {
+            l.draw(in: ctx, at: CGPoint(x: x, y: y))
+            return
+        }
+        ctx.beginTransparencyLayer(in: bounds.insetBy(dx: -2, dy: -2), auxiliaryInfo: nil)
+        l.draw(in: ctx, at: CGPoint(x: x, y: y))
+        ctx.setBlendMode(.destinationIn)
+        ctx.setFillColor(black)
+        if let kara { karaokeMask(ctx, l, kara, t, x0: x) }
+        if let typed { typewriterMask(ctx, l, typed, x0: x) }
+        if let h = hideLeftOf { fill(ctx, 0, -10_000, h) }
+        ctx.endTransparencyLayer()
+    }
+
+    private func fill(_ ctx: CGContext, _ a: CGFloat, _ x1: CGFloat, _ x2: CGFloat) {
+        guard x2 > x1 else { return }
+        ctx.setAlpha(a)
+        ctx.fill(CGRect(x: x1, y: bounds.minY - 20, width: x2 - x1, height: bounds.height + 40))
+    }
+
+    private func gradient(to a: CGFloat) -> CGGradient {
+        if let g = gradients[a] { return g }
+        let g = CGGradient(colorSpace: CGColorSpaceCreateDeviceGray(),
+                           colorComponents: [0, 1, 0, a], locations: [0, 1], count: 2)!
+        gradients[a] = g
+        return g
+    }
+
+    /// Sung part at full strength, the rest dimmed (逐字高亮) or hidden (逐字浮现).
+    /// A translation after the original is shown at a fixed secondary strength.
+    private func karaokeMask(_ ctx: CGContext, _ l: TextLayout, _ tl: LineTimeline, _ t: Double, x0: CGFloat) {
+        let dimA: CGFloat = karaoke == .highlight ? 0.38 : 0
+        let n = min(tl.length, l.length)
+        let origEnd = x0 + l.xs[n]
+        let big: CGFloat = 10_000
+        fill(ctx, l.length > n ? 0.6 : 1, origEnd, big)
+        if tl.unitOffsets.isEmpty {
+            let g = softEdge
+            let c = x0 + charEdge(l, tl, t)
+            let a0 = c - g / 2, a1 = c + g / 2
+            fill(ctx, 1, -big, min(a0, origEnd))
+            if a0 < origEnd {
+                ctx.saveGState()
+                ctx.setAlpha(1)
+                ctx.clip(to: CGRect(x: a0, y: bounds.minY - 20, width: min(a1, origEnd) - a0, height: bounds.height + 40))
+                ctx.drawLinearGradient(gradient(to: dimA), start: CGPoint(x: a0, y: 0), end: CGPoint(x: a1, y: 0), options: [])
+                ctx.restoreGState()
+            }
+            fill(ctx, dimA, a1, origEnd)
+        } else {
+            let us = tl.unitOffsets
+            for i in us.indices {
+                let u1 = i == 0 ? -big : x0 + l.xs[min(us[i], n)]
+                let u2 = i + 1 < us.count ? x0 + l.xs[min(us[i + 1], n)] : origEnd
+                let a = CGFloat(tl.unitAlpha(i, at: t))
+                fill(ctx, dimA + (1 - dimA) * a, u1, u2)
+            }
+        }
+    }
+
+    /// The character being typed at fraction `f` of the typewriter transition: its view x
+    /// range and how far it has appeared. Characters appear one after another across the
+    /// visible width.
+    private func typewriterCursor(_ l: TextLayout, _ f: CGFloat, x0: CGFloat) -> (x0: CGFloat, x1: CGFloat, alpha: CGFloat) {
+        let b = l.boundaries
+        guard b.count >= 2 else { return (x0, x0, 1) }
+        let visL = max(0, pad - x0), visR = min(l.size.width, bounds.width - pad - x0)
+        let r = visL + min(1, max(0, f)) * max(0, visR - visL)
+        var lo = 0, hi = b.count - 2   // last grapheme starting at or before r
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if l.xs[b[mid]] <= r { lo = mid } else { hi = mid - 1 }
+        }
+        let xa = l.xs[b[lo]], xb = l.xs[b[lo + 1]]
+        let frac = xb > xa ? min(1, (r - xa) / (xb - xa) * 2) : 1
+        return (x0 + xa, x0 + xb, frac)
+    }
+
+    private func typewriterMask(_ ctx: CGContext, _ l: TextLayout, _ f: CGFloat, x0: CGFloat) {
+        let c = typewriterCursor(l, f, x0: x0)
+        fill(ctx, 1, -10_000, c.x0)
+        fill(ctx, c.alpha, c.x0, c.x1)
+        fill(ctx, 0, c.x1, 10_000)
     }
 }
 
@@ -658,7 +1523,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lyricsState = LyricsState.none
     private var raw: RawLyrics?
     private var lines: [LyricLine] = []
+    private var linesVersion = 0
     private var fetchToken = 0
+
+    // Karaoke timeline of the current line, rebuilt only when the line or its timing changes.
+    private struct TimelineKey: Equatable {
+        let version: Int, index: Int, unit: KaraokeUnit, start: Double, end: Double
+    }
+    private var timelineKey: TimelineKey?
+    private var timeline: LineTimeline?
 
     private var collapsed: Bool? = nil
 
@@ -677,6 +1550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         applyFont()
         lyricView.centered = settings.centered
+        applyEffects()
         setCollapsed(true)
 
         pollTimer = Timer(timeInterval: 0.5, target: self, selector: #selector(poll), userInfo: nil, repeats: true)
@@ -773,6 +1647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fetchToken += 1
         raw = nil
         lines = []
+        linesVersion += 1
         lyricsState = .none
     }
 
@@ -789,14 +1664,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.raw = r
                 self.rebuildLines()
                 self.lyricsState = r.map { .found($0.source) } ?? .notFound
-                NSLog("LyricsBar: lyrics \(r?.source ?? "not found") (\(self.lines.count) lines)")
+                let timed = self.lines.filter { !$0.words.isEmpty }.count
+                NSLog("LyricsBar: lyrics \(r?.source ?? "not found") (\(self.lines.count) lines, \(timed) with word timing)")
             }
         }
     }
 
     private func rebuildLines() {
+        linesVersion += 1
         guard let r = raw else { lines = []; return }
-        lines = LRC.buildLines(lrc: r.lrc, tlrc: r.tlrc, showCredits: settings.showCredits)
+        lines = LRC.buildLines(lrc: r.lrc, tlrc: r.tlrc, lyricsfile: r.lyricsfile, showCredits: settings.showCredits)
     }
 
     // MARK: rendering
@@ -825,7 +1702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let titleLine = t.artist.isEmpty ? t.title : "\(t.title) - \(t.artist)"
 
         guard !lines.isEmpty else {
-            lyricView.update(text: titleLine, scroll: .marquee, dimmed: !playing, now: now)
+            lyricView.update(text: titleLine, id: -1, scroll: .marquee, dimmed: !playing, now: now)
             return
         }
 
@@ -837,7 +1714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if lines[mid].time <= pos { idx = mid; lo = mid + 1 } else { hi = mid - 1 }
         }
         guard idx >= 0 else {
-            lyricView.update(text: titleLine, scroll: .marquee, dimmed: !playing, now: now)
+            lyricView.update(text: titleLine, id: -1, scroll: .marquee, dimmed: !playing, now: now)
             return
         }
 
@@ -850,18 +1727,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gap = max(0.5, end - start)
         // The singing usually stops a bit before the next line starts; across long
         // instrumental gaps, cap by an estimate of how long the words take to sing.
+        // A source that knows when the line ends (lyricsfile, enhanced LRC) wins.
         let singDuration: Double
-        if gap <= 8 {
+        if let e = line.end, e - start >= 0.3 {
+            singDuration = min(e, end) - start
+        } else if gap <= 8 {
             singDuration = gap * 0.92
         } else {
-            singDuration = min(gap * 0.92, max(4, Self.estimatedSingTime(text) * 1.3))
+            singDuration = min(gap * 0.92, max(4, Self.estimatedSingTime(line.text) * 1.3))
         }
-        let p = min(1, max(0, (pos - start) / singDuration))
         if idx != lastLoggedLine && UserDefaults.standard.bool(forKey: "debug") {
             lastLoggedLine = idx
             NSLog("LyricsBar: [%.2f] line %d @%.2f: %@", pos, idx, start, text)
         }
-        lyricView.update(text: text, scroll: .synced(p), dimmed: !playing, now: now)
+        let key = TimelineKey(version: linesVersion, index: idx, unit: settings.karaokeUnit,
+                              start: start, end: start + singDuration)
+        if key != timelineKey {
+            timelineKey = key
+            timeline = Karaoke.timeline(text: line.text, words: line.words, start: start, end: start + singDuration,
+                                        hasEnd: line.end != nil, unit: key.unit)
+        }
+        lyricView.update(text: text, id: idx, scroll: .synced(timeline, pos), dimmed: !playing, now: now)
     }
     private var lastLoggedLine = -1
 
@@ -880,6 +1766,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyFont() {
         let size = settings.fontSize
         lyricView.font = NSFont.menuBarFont(ofSize: size)
+    }
+
+    private func applyEffects() {
+        lyricView.effect = settings.transition
+        lyricView.transitionDuration = settings.transitionSpeed
+        lyricView.karaoke = settings.karaoke
     }
 
     // MARK: menu
@@ -968,6 +1860,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fontItem.submenu = fontMenu
         menu.addItem(fontItem)
 
+        // Line transition + speed
+        let transItem = NSMenuItem(title: "切换动画", action: nil, keyEquivalent: "")
+        let transMenu = NSMenu()
+        for e in TransitionEffect.allCases {
+            let mi = item(e.title, #selector(setTransition(_:)))
+            mi.representedObject = e.rawValue
+            mi.state = settings.transition == e ? .on : .off
+            transMenu.addItem(mi)
+        }
+        transMenu.addItem(.separator())
+        transMenu.addItem(header("动画速度"))
+        for (title, seconds) in Settings.transitionSpeeds {
+            let mi = item(title, #selector(setTransitionSpeed(_:)))
+            mi.representedObject = seconds
+            mi.state = abs(settings.transitionSpeed - seconds) < 0.001 ? .on : .off
+            mi.isEnabled = settings.transition != .none
+            mi.indentationLevel = 1
+            transMenu.addItem(mi)
+        }
+        transItem.submenu = transMenu
+        menu.addItem(transItem)
+
+        // Karaoke style + unit
+        let karaItem = NSMenuItem(title: "逐字效果", action: nil, keyEquivalent: "")
+        let karaMenu = NSMenu()
+        for k in KaraokeStyle.allCases {
+            let mi = item(k.title, #selector(setKaraoke(_:)))
+            mi.representedObject = k.rawValue
+            mi.state = settings.karaoke == k ? .on : .off
+            karaMenu.addItem(mi)
+        }
+        karaMenu.addItem(.separator())
+        karaMenu.addItem(header("显示单位"))
+        for u in KaraokeUnit.allCases {
+            let mi = item(u.title, #selector(setKaraokeUnit(_:)))
+            mi.representedObject = u.rawValue
+            mi.state = settings.karaokeUnit == u ? .on : .off
+            mi.isEnabled = settings.karaoke != .off
+            mi.indentationLevel = 1
+            karaMenu.addItem(mi)
+        }
+        karaItem.submenu = karaMenu
+        menu.addItem(karaItem)
+
         let centered = item("歌词居中", #selector(toggleCentered))
         centered.state = settings.centered ? .on : .off
         menu.addItem(centered)
@@ -988,6 +1924,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
         let mi = NSMenuItem(title: title, action: action, keyEquivalent: key)
         mi.target = self
+        return mi
+    }
+
+    private func header(_ title: String) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        mi.isEnabled = false
         return mi
     }
 
@@ -1060,6 +2002,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleTranslation() { settings.showTranslation.toggle() }
+
+    @objc private func setTransition(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let e = TransitionEffect(rawValue: raw) else { return }
+        settings.transition = e
+        applyEffects()
+    }
+
+    @objc private func setTransitionSpeed(_ sender: NSMenuItem) {
+        guard let v = sender.representedObject as? Double else { return }
+        settings.transitionSpeed = v
+        applyEffects()
+    }
+
+    @objc private func setKaraoke(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let k = KaraokeStyle(rawValue: raw) else { return }
+        settings.karaoke = k
+        applyEffects()
+    }
+
+    @objc private func setKaraokeUnit(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let u = KaraokeUnit(rawValue: raw) else { return }
+        settings.karaokeUnit = u   // render() rebuilds the timeline on the next frame
+    }
 
     @objc private func toggleCredits() {
         settings.showCredits.toggle()
